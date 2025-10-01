@@ -1,4 +1,6 @@
+import 'package:ai_bot/infrastructure/services/llm_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:dio/dio.dart';
 import '../../domain/entities/message.dart';
 import '../../domain/entities/personality.dart';
@@ -6,14 +8,13 @@ import '../../domain/repositories/chat_repository.dart';
 import '../../infrastructure/repositories/mock_chat_repository.dart';
 import '../../infrastructure/repositories/openweather_repository.dart';
 import '../../application/services/llm_service.dart';
-import '../../infrastructure/services/mock_llm_service.dart';
 
-// Base Providers - These are initialized first
+// setup dio with timeouts
 final dioProvider = Provider<Dio>((ref) {
   return Dio(
     BaseOptions(
-      connectTimeout: const Duration(seconds: 10),
-      receiveTimeout: const Duration(seconds: 10),
+      connectTimeout: const Duration(seconds: 30),
+      receiveTimeout: const Duration(seconds: 30),
     ),
   );
 });
@@ -24,8 +25,24 @@ final weatherRepositoryProvider = Provider((ref) {
 });
 
 final llmServiceProvider = Provider<LLMService>((ref) {
+  final dio = ref.watch(dioProvider);
   final weatherRepo = ref.watch(weatherRepositoryProvider);
-  return MockLLMService(weatherRepo);
+  
+  final apiKey = dotenv.env['GEMINI_API_KEY'] ?? '';
+  
+  if (apiKey.isEmpty) {
+    throw Exception(
+      'GEMINI_API_KEY not found in .env file. '
+      'Please add your Google Gemini API key to use the real LLM service.\n'
+      'Get your key at: https://makersuite.google.com/app/apikey',
+    );
+  }
+  
+  return GeminiLLMService(
+    dio: dio,
+    weatherRepository: weatherRepo,
+    apiKey: apiKey,
+  );
 });
 
 final chatRepositoryProvider = Provider<ChatRepository>((ref) {
@@ -33,7 +50,6 @@ final chatRepositoryProvider = Provider<ChatRepository>((ref) {
   return MockChatRepository(llmService);
 });
 
-// Chat State
 class ChatState {
   final Map<String, List<Message>> conversations;
   final bool isLoading;
@@ -62,7 +78,6 @@ class ChatState {
   }
 }
 
-// Chat Notifier
 class ChatNotifier extends StateNotifier<ChatState> {
   final ChatRepository _repository;
 
@@ -83,10 +98,9 @@ class ChatNotifier extends StateNotifier<ChatState> {
       timestamp: timestamp,
     );
 
-    // Add user message
     _addMessage(userMessage, personality.id);
 
-    // Create streaming assistant message
+    // setup assistant message for streaming
     final assistantTimestamp = DateTime.now();
     var assistantMessage = Message(
       id: '${assistantTimestamp.millisecondsSinceEpoch}_assistant',
@@ -99,7 +113,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
     _addMessage(assistantMessage, personality.id);
 
     try {
-      // Stream the response
+      // stream response chunks
       await for (final chunk in _repository.sendMessage(content, personality)) {
         assistantMessage = assistantMessage.copyWith(
           content: assistantMessage.content + chunk,
@@ -107,7 +121,7 @@ class ChatNotifier extends StateNotifier<ChatState> {
         _updateMessage(assistantMessage, personality.id);
       }
 
-      // Mark as complete
+      // done streaming
       assistantMessage = assistantMessage.copyWith(isStreaming: false);
       _updateMessage(assistantMessage, personality.id);
     } catch (e) {
@@ -156,7 +170,6 @@ class ChatNotifier extends StateNotifier<ChatState> {
   }
 }
 
-// Chat Provider - This depends on chatRepositoryProvider
 final chatProvider = StateNotifierProvider<ChatNotifier, ChatState>((ref) {
   final repository = ref.watch(chatRepositoryProvider);
   return ChatNotifier(repository);
